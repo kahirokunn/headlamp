@@ -62,6 +62,29 @@ The plugin registry makes functionality available to plugins.
 The goal is to make more functionality available to plugins. Here is what we
 have so far:
 
+### Translations outside React
+
+Use `getPluginTranslation` from `@kinvolk/headlamp-plugin/lib` when commands,
+notifications or callbacks need translated text but cannot call the
+`useTranslation` hook. Pass the plugin's package name. The promise resolves after
+Headlamp's current language is loaded, and the returned translation function keeps
+following later language changes.
+
+```ts
+import { getPluginTranslation } from '@kinvolk/headlamp-plugin/lib';
+
+async function failedMessage(clusterName: string) {
+  const t = await getPluginTranslation('my-plugin');
+  return t('Could not connect to {{name}}', { name: clusterName });
+}
+```
+
+Call the function when the text is needed rather than while the plugin is loading;
+Headlamp registers plugin translations after plugins have run. Configure the
+plugin's supported locales as described in the [i18n guide](../i18n.md).
+
+- Example plugin: [How to translate Headlamp event notifications](https://github.com/kubernetes-sigs/headlamp/tree/main/plugins/examples/headlamp-events)
+
 ### App Bar Action
 
 Show a component in the top right of the app bar with
@@ -151,6 +174,23 @@ Or, add a component to the bottom of a details view with
 
 - Example plugin: [How To set a Details View Section](https://github.com/kubernetes-sigs/headlamp/tree/main/plugins/examples/details-view)
 - API reference: [registerDetailsViewSection](../../api/plugin/registry/functions/registerdetailsviewsection)
+
+### Discovered Clusters
+
+Use [`K8s.useClustersConf()`](../../api/modules/lib_k8s.md#useclustersconf)
+to find the clusters that Headlamp has configured. Clusters discovered from
+Kubernetes resources include `meta_data.discoveryOrigin`. For example, an
+inventory plugin can find ClusterProfile-derived clusters by looking for
+`clusterprofiles` in the `multicluster.x-k8s.io` API group. Pass their
+`Cluster.name` values to resource hooks such as
+`K8s.ResourceClasses.Pod.useList({ clusters })`.
+
+To read the ClusterProfile itself, use a resource hook on the management cluster
+named in `discoveryOrigin.cluster`, in the recorded resource namespace. If the
+name is empty, skip the read. Headlamp could not identify a connection to the
+management cluster, for example because a browser kubeconfig uses its name. Match
+the resource by UID so that a replacement with the same name is distinguished
+from the original. The read uses the management cluster's normal authentication.
 
 ### Dynamic Clusters
 

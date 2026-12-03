@@ -22,10 +22,11 @@ import { isDebugVerbose } from '../../../../helpers/debugVerbose';
 import { getAppUrl } from '../../../../helpers/getAppUrl';
 import { getHeadlampAPIHeaders } from '../../../../helpers/getHeadlampAPIHeaders';
 import { isBackstage } from '../../../../helpers/isBackstage';
-import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
 import { logout } from '../../../auth';
 import { getCluster } from '../../../cluster';
+import { notifyTokenRefreshed } from '../../../queryClient';
+import { getRequestKubeconfig } from '../../discoveryOrigin';
 import type { KubeObjectInterface } from '../../KubeObject';
 import type { ApiError } from '../v2/ApiError';
 import { CLUSTERS_PREFIX, DEFAULT_TIMEOUT, JSON_HEADERS } from './constants';
@@ -202,7 +203,7 @@ export async function clusterRequest(
 
   let fullPath = path;
   if (cluster) {
-    const kubeconfig = await findKubeconfigByClusterName(cluster);
+    const kubeconfig = await getRequestKubeconfig(cluster);
     if (kubeconfig !== null) {
       opts.headers['KUBECONFIG'] = kubeconfig;
       opts.headers['X-HEADLAMP-USER-ID'] = userID;
@@ -283,6 +284,10 @@ export async function clusterRequest(
     error.status = aborted ? 408 : 502;
 
     return Promise.reject(error);
+  }
+
+  if (cluster && response.headers.get('X-Headlamp-Auth-Changed') === '1') {
+    notifyTokenRefreshed(cluster);
   }
 
   // The backend signals through this header that it wants a reload.

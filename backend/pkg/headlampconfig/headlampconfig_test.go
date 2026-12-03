@@ -59,8 +59,12 @@ func (stubContextStore) AddContextWithKeyAndTTL(*kubeconfig.Context, string, tim
 	return nil
 }
 func (stubContextStore) UpdateTTL(string, time.Duration) error        { return nil }
+func (stubContextStore) DiscoveryRootsChanged() <-chan struct{}       { return nil }
 func (stubContextStore) AddListener(kubeconfig.ContextChangeListener) {}
 func (stubContextStore) GetContextKeys() ([]string, error)            { return nil, nil }
+func (stubContextStore) ReplaceContext(string, *kubeconfig.Context, *kubeconfig.Context) (bool, error) {
+	return false, nil
+}
 
 // Compile-time check that the stub satisfies the interface.
 var _ kubeconfig.ContextStore = stubContextStore{}
