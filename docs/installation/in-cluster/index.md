@@ -29,6 +29,15 @@ helm install my-headlamp headlamp/headlamp --namespace kube-system -f values.yam
 helm install my-headlamp headlamp/headlamp --namespace kube-system --set replicaCount=2
 ```
 
+By default, a fresh install of the chart creates the Headlamp ServiceAccount
+but does not bind it to `cluster-admin` or any other role. During a Helm upgrade,
+the chart's automatic value preserves an existing legacy binding until an
+administrator explicitly migrates it. Users continue to access Kubernetes with
+their own credentials and permissions. See the chart's
+[ServiceAccount permissions and migration](https://github.com/kubernetes-sigs/headlamp/blob/main/charts/headlamp/README.md#serviceaccount-permissions-and-migration)
+guidance when enabling a server-side discovery feature or upgrading an older
+release.
+
 ### Cluster Inventory
 
 Cluster Inventory lets a shared Headlamp deployment discover clusters from
@@ -67,7 +76,8 @@ ClusterProfile access; `*` cannot be combined with named namespaces. The default
 label selector excludes profiles carrying `headlamp.dev/ignore`.
 
 Each valid `status.accessProviders` entry becomes a selectable connection, with
-`-<access-provider-name>` appended to its context name. Its `cluster` supplies the
+`-<access-provider-name>` and a hash of the ClusterProfile's UID appended to its
+context name. Its `cluster` supplies the
 HTTPS endpoint, inline CA data, TLS settings, and proxy URL. Invalid entries are
 excluded independently. Provider names do not select credentials.
 Headlamp does not execute access-provider plugins or read cluster credentials
@@ -95,6 +105,14 @@ The management identity needs `get`, `list`, and `watch` on `clusters` in
 See [Cluster API discovery](../../development/cluster-api-discovery.md) for the Secret
 contract and supported settings.
 
+### Upgrading Cluster Inventory and Cluster API connections
+
+Cluster Inventory and Cluster API connection names now include a hash of the
+ClusterProfile or Cluster UID. When upgrading from a version without this suffix,
+existing connections receive new names even if the Kubernetes resources are
+unchanged. Open each connection and sign in again, update bookmarked URLs, and
+reapply any Headlamp settings saved under the old connection name.
+
 ### Namespace discovery for namespace-scoped users
 
 Users who may not list namespaces (for example OIDC users with only
@@ -111,8 +129,8 @@ config:
 How it works:
 
 - The Headlamp service account lists the namespace **names**. This is the only
-  request made with the service account, so it needs `list` on `namespaces`
-  (the chart's default `cluster-admin` binding covers that).
+  request made with the service account, so it needs `list` on `namespaces`.
+  Grant this separately; the chart does not provide that permission by default.
 - For each namespace, Headlamp sends a SelfSubjectAccessReview **with the
   user's own token**. A namespace is shown when the user may get that
   namespace or list pods, deployments, services or configmaps there. Users
@@ -173,11 +191,25 @@ Mounting extra kubeconfig files is only needed if you want Headlamp to show
 **additional** clusters besides the one it is deployed to.
 
 :::note
-In in-cluster mode, the `KUBECONFIG` environment variable is ignored. To point
-Headlamp at kubeconfig files, either mount them at the default location shown
-below, pass the `-kubeconfig` argument, or set the `HEADLAMP_CONFIG_KUBECONFIG`
-environment variable. Kubeconfig files are read when the server starts, so
+In in-cluster mode, the standard `KUBECONFIG` environment variable is
+ignored. Mounting a file is not enough: explicitly pass its path with
+`-kubeconfig` or set `HEADLAMP_CONFIG_KUBECONFIG`. This declaration marks the
+connection as operator-trusted. The desktop dynamic-persistence path under
+`/home/headlamp/.config/Headlamp/kubeconfigs` is deliberately not loaded in
+shared deployments. Kubeconfig files are read when the server starts, so
 restart the pod after changing them.
+:::
+
+:::warning Upgrading a deployment that mounts the default kubeconfig path
+Earlier versions loaded a kubeconfig mounted at
+`/home/headlamp/.config/Headlamp/kubeconfigs/config` without any argument.
+That is where desktop Headlamp saves the clusters users add, so in-cluster mode
+no longer loads it: its clusters would be shared with every user. A deployment
+that still mounts a kubeconfig there starts without those clusters and logs a
+warning. Keep the mount and add
+`-kubeconfig=/home/headlamp/.config/Headlamp/kubeconfigs/config` to
+`config.extraArgs`, or mount it elsewhere as shown below. The clusters are then
+listed with the origin _Kubeconfig_ instead of _Plugin_.
 :::
 
 First, store the kubeconfig for the extra cluster(s) in a Secret. The examples
@@ -189,32 +221,10 @@ kubectl create secret generic headlamp-kubeconfig \
   --namespace kube-system
 ```
 
-### Option 1: Mount the kubeconfig at the default location
+### Mount a trusted kubeconfig with the -kubeconfig argument
 
-Headlamp loads a kubeconfig file from
-`/home/headlamp/.config/Headlamp/kubeconfigs/config` at startup. Mount the
-Secret at that directory with these Helm values (the key inside the Secret
-must be named `config`):
-
-```yaml
-volumeMounts:
-  - name: kubeconfig
-    mountPath: /home/headlamp/.config/Headlamp/kubeconfigs
-    readOnly: true
-volumes:
-  - name: kubeconfig
-    secret:
-      secretName: headlamp-kubeconfig
-```
-
-```bash
-helm install my-headlamp headlamp/headlamp --namespace kube-system -f values.yaml
-```
-
-### Option 2: Mount the kubeconfig anywhere and use the -kubeconfig argument
-
-If you prefer an explicit path, mount the Secret wherever you like and pass
-the path with the `-kubeconfig` argument through `config.extraArgs`:
+Mount the Secret wherever you like and pass the path with the `-kubeconfig`
+argument through `config.extraArgs`:
 
 ```yaml
 config:
