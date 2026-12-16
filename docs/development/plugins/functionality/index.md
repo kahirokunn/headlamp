@@ -62,6 +62,29 @@ The plugin registry makes functionality available to plugins.
 The goal is to make more functionality available to plugins. Here is what we
 have so far:
 
+### Translations outside React
+
+Use `getPluginTranslation` from `@kinvolk/headlamp-plugin/lib` when commands,
+notifications or callbacks need translated text but cannot call the
+`useTranslation` hook. Pass the plugin's package name. The promise resolves after
+Headlamp's current language is loaded, and the returned translation function keeps
+following later language changes.
+
+```ts
+import { getPluginTranslation } from '@kinvolk/headlamp-plugin/lib';
+
+async function failedMessage(clusterName: string) {
+  const t = await getPluginTranslation('my-plugin');
+  return t('Could not connect to {{name}}', { name: clusterName });
+}
+```
+
+Call the function when the text is needed rather than while the plugin is loading;
+Headlamp registers plugin translations after plugins have run. Configure the
+plugin's supported locales as described in the [i18n guide](../i18n.md).
+
+- Example plugin: [How to translate Headlamp event notifications](https://github.com/kubernetes-sigs/headlamp/tree/main/plugins/examples/headlamp-events)
+
 ### App Bar Action
 
 Show a component in the top right of the app bar with
@@ -151,6 +174,23 @@ Or, add a component to the bottom of a details view with
 
 - Example plugin: [How To set a Details View Section](https://github.com/kubernetes-sigs/headlamp/tree/main/plugins/examples/details-view)
 - API reference: [registerDetailsViewSection](../../api/plugin/registry/functions/registerdetailsviewsection)
+
+### Discovered Clusters
+
+Use [`K8s.useClustersConf()`](../../api/modules/lib_k8s.md#useclustersconf)
+to find the clusters that Headlamp has configured. Clusters discovered from
+Kubernetes resources include `meta_data.discoveryOrigin`. For example, an
+inventory plugin can find ClusterProfile-derived clusters by looking for
+`clusterprofiles` in the `multicluster.x-k8s.io` API group. Pass their
+`Cluster.name` values to resource hooks such as
+`K8s.ResourceClasses.Pod.useList({ clusters })`.
+
+To read the ClusterProfile itself, use a resource hook on the management cluster
+named in `discoveryOrigin.cluster`, in the recorded resource namespace. If the
+name is empty, skip the read. Headlamp could not identify a connection to the
+management cluster, for example because a browser kubeconfig uses its name. Match
+the resource by UID so that a replacement with the same name is distinguished
+from the original. The read uses the management cluster's normal authentication.
 
 ### Dynamic Clusters
 
@@ -299,6 +339,42 @@ React to Headlamp events with
 
 Plugins can have user settings. Create them with
 [registerPluginSettings](../../api/plugin/registry/functions/registerpluginsettings).
+Declare the accepted values in a
+[plugin settings schema](../settings.md) so Headlamp and deployment tools can
+validate and document them.
+Schema metadata and generated settings forms are **Experimental / Preview**;
+validate them before production use.
+
+Use the exported `Settings.useValidated(pluginName)` hook for the common
+runtime path. It loads the plugin's package schema, resolves user, cluster, and
+administrator precedence, applies defaults, and returns a typed value with one
+compact error:
+
+```ts
+import { Settings } from '@kinvolk/headlamp-plugin/lib';
+
+function Connect({ clusterName }: { clusterName: string }) {
+  const settings = Settings.useValidated<{ endpoint: string; retries: number }>('my-plugin', {
+    clusterName,
+  });
+
+  if (!settings.valid) {
+    return <Error message={settings.error} />;
+  }
+  return <Client endpoint={settings.value.endpoint} retries={settings.value.retries} />;
+}
+```
+
+Outside React, use `Settings.getValidated(pluginName, options)`. Custom
+settings forms can pass a draft as `{ candidate }` to the hook or call
+`Settings.validateForPlugin(pluginName, candidate)` before saving. The
+lower-level `Settings.validate(schema, candidate)` and
+`Settings.createValidator(schema)` remain available for tooling or schemas
+not loaded from a package, together with Headlamp-owned result and error types.
+Plugins should use these stable Headlamp surfaces instead of importing or
+bundling AJV or duplicating schema rules. See the
+[settings validation tutorial](../../../tutorials/plugin-development/getting-started/validating-plugin-settings/)
+for defaults, invalid-value fencing, and advanced use.
 
 - Example plugin: [How to create plugin settings and use them](https://github.com/kubernetes-sigs/headlamp/tree/main/plugins/examples/change-logo)
 

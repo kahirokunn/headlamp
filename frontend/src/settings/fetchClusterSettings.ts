@@ -14,17 +14,32 @@
  * limitations under the License.
  */
 
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
-import { useDispatch } from 'react-redux';
-import { decodeBase64 } from '../helpers/base64';
+import { useDispatch, useStore } from 'react-redux';
+import { useClustersConf } from '../lib/k8s';
+import { ApiError } from '../lib/k8s/api/v2/ApiError';
 import { clusterFetch } from '../lib/k8s/api/v2/fetch';
+import {
+  getClusterIdentityGeneration,
+  registerIdentityQueryClient,
+  registerIdentitySettingsStore,
+} from '../lib/queryClient';
 import { useTypedSelector } from '../redux/hooks';
 import type { SettingsSource } from './adminSettingsSlice';
-import { setClusterSettings } from './adminSettingsSlice';
+import {
+  clearClusterSettings,
+  markClusterSettingsReady,
+  setClusterSettings,
+} from './adminSettingsSlice';
 
 const SETTINGS_DATA_KEY = 'settings.json';
 const REFETCH_INTERVAL = 60_000; // 1 minute
+type SettingsFetchResult = { data: Record<string, any> | null; failed: boolean };
+export type ClusterSettingsSnapshot = {
+  settings: Record<string, any>;
+  completeClusters: string[];
+};
 
 /**
  * Deep merges source into target. Arrays and non-plain-objects are overwritten,
@@ -32,12 +47,8 @@ const REFETCH_INTERVAL = 60_000; // 1 minute
  */
 function deepMerge(target: Record<string, any>, source: Record<string, any>): Record<string, any> {
   for (const key of Object.keys(source)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      continue;
-    }
-
     const srcVal = source[key];
-    const tgtVal = target[key];
+    const tgtVal = Object.hasOwn(target, key) ? target[key] : undefined;
 
     if (
       typeof srcVal === 'object' &&
@@ -47,9 +58,19 @@ function deepMerge(target: Record<string, any>, source: Record<string, any>): Re
       tgtVal !== null &&
       !Array.isArray(tgtVal)
     ) {
-      target[key] = deepMerge(tgtVal, srcVal);
+      Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: deepMerge(tgtVal, srcVal),
+      });
     } else {
-      target[key] = srcVal;
+      Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: srcVal,
+      });
     }
   }
   return target;
@@ -65,10 +86,10 @@ function deepMerge(target: Record<string, any>, source: Record<string, any>): Re
  * `disabled` is a UI affordance, not a confidentiality boundary — anything
  * sensitive must be protected via RBAC on the underlying ConfigMap/Secret.
  */
-export async function fetchSource(
+async function fetchSourceResult(
   clusterName: string,
   source: SettingsSource
-): Promise<Record<string, any> | null> {
+): Promise<SettingsFetchResult> {
   const ns = source.namespace ?? 'headlamp-tools';
   const isSecret = source.type?.toLowerCase() === 'secret';
   const resourceType = isSecret ? 'secrets' : 'configmaps';
@@ -82,20 +103,39 @@ export async function fetchSource(
     if (isSecret) {
       const encoded = resource?.data?.[SETTINGS_DATA_KEY];
       if (typeof encoded === 'string') {
-        raw = decodeBase64(encoded);
+        raw = new TextDecoder('utf-8', { fatal: true }).decode(
+          Uint8Array.from(atob(encoded), character => character.charCodeAt(0))
+        );
       }
     } else {
       raw = resource?.data?.[SETTINGS_DATA_KEY];
     }
 
     if (typeof raw !== 'string') {
-      return null;
+      return { data: null, failed: false };
     }
 
-    return JSON.parse(raw);
-  } catch {
-    return null;
+    const data: unknown = JSON.parse(raw);
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      return { data: null, failed: true };
+    }
+    return {
+      data,
+      failed: false,
+    };
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      return { data: null, failed: false };
+    }
+    return { data: null, failed: true };
   }
+}
+
+export async function fetchSource(
+  clusterName: string,
+  source: SettingsSource
+): Promise<Record<string, any> | null> {
+  return (await fetchSourceResult(clusterName, source)).data;
 }
 
 /**
@@ -105,17 +145,29 @@ export async function fetchSource(
 async function fetchClusterSources(
   clusterName: string,
   sources: SettingsSource[]
-): Promise<Record<string, any> | null> {
+): Promise<SettingsFetchResult> {
   let merged: Record<string, any> | null = null;
 
   for (const source of sources) {
-    const data = await fetchSource(clusterName, source);
+    const { data, failed } = await fetchSourceResult(clusterName, source);
+    if (failed) {
+      return { data: null, failed: true };
+    }
     if (data !== null) {
       merged = merged ? deepMerge(merged, data) : structuredClone(data);
     }
   }
 
-  return merged;
+  return { data: merged, failed: false };
+}
+
+export function hasConfiguredClusterSettingsSources(
+  sources: Record<string, SettingsSource[]>,
+  clusterName: string
+): boolean {
+  const wildcardSources = Object.hasOwn(sources, '*') ? sources['*'] : undefined;
+  const clusterSources = Object.hasOwn(sources, clusterName) ? sources[clusterName] : undefined;
+  return (wildcardSources?.length ?? 0) + (clusterSources?.length ?? 0) > 0;
 }
 
 /**
@@ -126,10 +178,10 @@ function resolveClusterNames(
   knownClusters: string[]
 ): { clusterName: string; clusterSources: SettingsSource[] }[] {
   const result: { clusterName: string; clusterSources: SettingsSource[] }[] = [];
-  const wildcardSources = sources['*'];
+  const wildcardSources = Object.hasOwn(sources, '*') ? sources['*'] : undefined;
 
   for (const cluster of knownClusters) {
-    const specific = sources[cluster];
+    const specific = Object.hasOwn(sources, cluster) ? sources[cluster] : undefined;
     if (!specific && !wildcardSources) {
       continue;
     }
@@ -150,27 +202,31 @@ function resolveClusterNames(
 export async function fetchAllClusterSettings(
   sources: Record<string, SettingsSource[]>,
   knownClusters: string[]
-): Promise<Record<string, any>> {
+): Promise<ClusterSettingsSnapshot> {
   const targets = resolveClusterNames(sources, knownClusters);
   if (targets.length === 0) {
-    return {};
+    return { settings: {}, completeClusters: [] };
   }
 
   const entries = await Promise.all(
     targets.map(async ({ clusterName, clusterSources }) => {
-      const data = await fetchClusterSources(clusterName, clusterSources);
-      return data !== null ? ([clusterName, data] as const) : null;
+      const identityGeneration = getClusterIdentityGeneration(clusterName);
+      const result = await fetchClusterSources(clusterName, clusterSources);
+      return [clusterName, result, identityGeneration] as const;
     })
   );
 
-  const result: Record<string, any> = {};
-  for (const entry of entries) {
-    if (entry !== null) {
-      result[entry[0]] = entry[1];
+  const result: Record<string, any> = Object.create(null);
+  const completeClusters = new Set<string>();
+  for (const [clusterName, outcome, identityGeneration] of entries) {
+    if (getClusterIdentityGeneration(clusterName) === identityGeneration && !outcome.failed) {
+      completeClusters.add(clusterName);
+      if (outcome.data !== null) {
+        result[clusterName] = outcome.data;
+      }
     }
   }
-
-  return result;
+  return { settings: result, completeClusters: [...completeClusters] };
 }
 
 /**
@@ -179,23 +235,90 @@ export async function fetchAllClusterSettings(
  */
 export function useClusterDefinedSettings() {
   const dispatch = useDispatch();
+  const queryClient = useQueryClient();
+  const settingsStore = useStore();
   const sources = useTypedSelector(state => state.adminSettings.sources);
-  const clusters = useTypedSelector(state => state.config.clusters);
+  const clusters = useClustersConf();
+  const currentClusterSettings = useTypedSelector(state => state.adminSettings.clusterSettings);
+  const currentClusterSettingsReady = useTypedSelector(
+    state => state.adminSettings.clusterSettingsReady
+  );
+  const clusterSettingsRevision = useTypedSelector(
+    state => state.adminSettings.clusterSettingsRevision
+  );
 
   const knownClusterNames = useMemo(() => (clusters ? Object.keys(clusters) : []), [clusters]);
 
   const hasSources = Object.keys(sources).length > 0;
+  useEffect(() => registerIdentityQueryClient(queryClient), [queryClient]);
+  useEffect(() => registerIdentitySettingsStore(settingsStore), [settingsStore]);
 
-  const { data } = useQuery({
-    queryKey: ['cluster-defined-settings', sources, knownClusterNames],
-    queryFn: () => fetchAllClusterSettings(sources, knownClusterNames),
-    enabled: hasSources && knownClusterNames.length > 0,
-    refetchInterval: REFETCH_INTERVAL,
+  const targets = useMemo(
+    () => resolveClusterNames(sources, knownClusterNames),
+    [knownClusterNames, sources]
+  );
+  const clusterQueries = useQueries({
+    queries: targets.map(({ clusterName, clusterSources }) => ({
+      queryKey: ['cluster-defined-settings', clusterName, clusterSources, clusterSettingsRevision],
+      queryFn: async () => {
+        const identityGeneration = getClusterIdentityGeneration(clusterName);
+        const outcome = await fetchClusterSources(clusterName, clusterSources);
+        return {
+          clusterName,
+          ...outcome,
+          identityCurrent: getClusterIdentityGeneration(clusterName) === identityGeneration,
+        };
+      },
+      enabled: hasSources && knownClusterNames.length > 0,
+      refetchInterval: REFETCH_INTERVAL,
+      structuralSharing: false,
+    })),
   });
 
   useEffect(() => {
-    if (data) {
-      dispatch(setClusterSettings(data));
+    const configuredClusters = new Set(targets.map(target => target.clusterName));
+    const nextSettings = { ...currentClusterSettings };
+    const newlyReadyClusters: string[] = [];
+    for (const result of clusterQueries) {
+      const snapshot = result.data;
+      if (!snapshot || snapshot.failed || !snapshot.identityCurrent) {
+        continue;
+      }
+      if (snapshot.data === null) {
+        delete nextSettings[snapshot.clusterName];
+      } else {
+        Object.defineProperty(nextSettings, snapshot.clusterName, {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: snapshot.data,
+        });
+      }
+      if (currentClusterSettingsReady[snapshot.clusterName] !== true) {
+        newlyReadyClusters.push(snapshot.clusterName);
+      }
     }
-  }, [data, dispatch]);
+    const removedClusters = [
+      ...new Set([
+        ...Object.keys(currentClusterSettings),
+        ...Object.keys(currentClusterSettingsReady),
+      ]),
+    ].filter(cluster => !configuredClusters.has(cluster));
+    removedClusters.forEach(cluster => {
+      delete nextSettings[cluster];
+    });
+    if (
+      !(
+        Object.entries(nextSettings).every(
+          ([cluster, settings]) => currentClusterSettings[cluster] === settings
+        ) && Object.keys(nextSettings).length === Object.keys(currentClusterSettings).length
+      )
+    ) {
+      dispatch(setClusterSettings(nextSettings));
+    }
+    removedClusters.forEach(cluster => dispatch(clearClusterSettings(cluster)));
+    if (newlyReadyClusters.length > 0) {
+      dispatch(markClusterSettingsReady(newlyReadyClusters));
+    }
+  }, [clusterQueries, currentClusterSettings, currentClusterSettingsReady, dispatch, targets]);
 }

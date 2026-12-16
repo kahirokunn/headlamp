@@ -23,12 +23,16 @@ import { getCluster } from '../cluster';
 import { clusterRequest } from './api/v1/clusterRequests';
 import { ApiError } from './api/v2/ApiError';
 import { Cluster, LabelSelector, StringDict } from './cluster';
+
 export { ResourceClasses } from './resourceClasses';
+import { selectDiscoveryManagementNames, selectVisibleClusters } from './discoveryOrigin';
 import { matchExpressionSimplifier, matchLabelsSimplifier } from './labelSelector';
 
 // Defined in a leaf module so resource classes can use them without importing
 // this file, which re-exports ResourceClasses and would create a cycle.
 export { matchExpressionSimplifier, matchLabelsSimplifier };
+
+export { getResourceClass } from './getResourceClass';
 
 /** Hook for getting or fetching the clusters configuration.
  * This gets the clusters from the redux store. The redux store is updated
@@ -39,17 +43,21 @@ export { matchExpressionSimplifier, matchLabelsSimplifier };
  * */
 export function useClustersConf(): ConfigState['allClusters'] {
   const state = useTypedSelector(state => state.config);
-  return useMemo(
-    () =>
-      state.clusters === null
-        ? null
-        : _.cloneDeep({
-            ...state.allClusters,
-            ...state.clusters,
-            ...state.statelessClusters,
-          }),
-    [state.clusters, state.allClusters, state.statelessClusters]
-  );
+  const clusters = selectVisibleClusters(state);
+  const managementNames = selectDiscoveryManagementNames(state);
+  return useMemo(() => {
+    if (clusters === null) {
+      return null;
+    }
+    const result = _.cloneDeep(clusters);
+    for (const cluster of Object.values(result)) {
+      const origin = cluster.meta_data?.discoveryOrigin;
+      if (origin?.cluster && !managementNames.has(origin.cluster)) {
+        origin.cluster = '';
+      }
+    }
+    return result;
+  }, [clusters, managementNames]);
 }
 
 export { useCluster, useConnectApi, useSelectedClusters } from './api/v1/hooks';

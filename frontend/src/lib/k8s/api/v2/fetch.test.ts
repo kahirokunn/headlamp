@@ -17,10 +17,12 @@
 import nock from 'nock';
 import { afterEach, beforeEach, describe, expect, it, Mock, vi } from 'vitest';
 import { setBackendToken } from '../../../../helpers/getHeadlampAPIHeaders';
+import { setConfig, setStatelessConfig } from '../../../../redux/configSlice';
+import store from '../../../../redux/stores/store';
 import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
 import { getClusterAuthType } from '../../clusterAuthType';
-import { BASE_HTTP_URL, clusterFetch } from './fetch';
+import { backendFetch, BASE_HTTP_URL, clusterFetch } from './fetch';
 
 vi.mock('../../../auth', () => ({
   getToken: vi.fn(),
@@ -70,6 +72,115 @@ describe('clusterFetch', () => {
     const responseBody = await response.json();
 
     expect(responseBody).toEqual(mockResponse);
+  });
+
+  it('establishes a dynamic owner session once and retries a stateless request', async () => {
+    const scope = nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(401, 'authentication required', { 'X-Headlamp-Dynamic-Owner': 'required' })
+      .get('/config')
+      .reply(200, {
+        clusters: [
+          { name: 'stateless', meta_data: { isStateless: true } },
+          { name: 'main', meta_data: {} },
+        ],
+      })
+      .post('/clusters/main/dynamic-owner-session')
+      .reply(204)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .matchHeader('KUBECONFIG', kubeconfig)
+      .reply(200, mockResponse);
+
+    const response = await clusterFetch(testUrl, { cluster: clusterName });
+
+    expect(await response.json()).toEqual(mockResponse);
+    expect(scope.isDone()).toBe(true);
+  });
+
+  it('does not retry when no owner session can be established', async () => {
+    const scope = nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(401, 'authentication required', { 'X-Headlamp-Dynamic-Owner': 'required' })
+      .get('/config')
+      .reply(200, { clusters: [{ name: 'main', meta_data: {} }] })
+      .post('/clusters/main/dynamic-owner-session')
+      .reply(401);
+
+    await expect(clusterFetch(testUrl, { cluster: clusterName })).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(scope.isDone()).toBe(true);
+  });
+
+  it('establishes an owner session for proxy-authenticated bootstrap requests', async () => {
+    (findKubeconfigByClusterName as Mock).mockResolvedValue(null);
+    const scope = nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(401, 'authentication required', { 'X-Headlamp-Dynamic-Owner': 'required' })
+      .get('/config')
+      .reply(200, { clusters: [{ name: 'main', meta_data: {} }] })
+      .post('/clusters/main/dynamic-owner-session')
+      .reply(204)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(200, mockResponse);
+
+    const response = await clusterFetch(testUrl, { cluster: clusterName });
+
+    expect(await response.json()).toEqual(mockResponse);
+    expect(scope.isDone()).toBe(true);
+  });
+
+  it('signals a successful OIDC refresh before returning the response', async () => {
+    const credentialChange = vi.fn();
+    window.addEventListener('headlamp-credentials-changed', credentialChange);
+    nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(200, mockResponse, { 'X-Headlamp-Auth-Changed': '1' });
+
+    await clusterFetch(testUrl, { cluster: clusterName });
+
+    expect(credentialChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ cluster: clusterName }),
+      })
+    );
+    window.removeEventListener('headlamp-credentials-changed', credentialChange);
+  });
+
+  it('signals a successful OIDC refresh even when the upstream request fails', async () => {
+    const credentialChange = vi.fn();
+    window.addEventListener('headlamp-credentials-changed', credentialChange);
+    nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(401, { message: 'expired upstream token' }, { 'X-Headlamp-Auth-Changed': '1' });
+
+    await expect(clusterFetch(testUrl, { cluster: clusterName })).rejects.toThrow(
+      'expired upstream token'
+    );
+    expect(credentialChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ cluster: clusterName }),
+      })
+    );
+    window.removeEventListener('headlamp-credentials-changed', credentialChange);
+  });
+
+  it('scopes an inferred credential refresh to the request cluster', async () => {
+    const credentialChange = vi.fn();
+    const path = `/clusters/${encodeURIComponent(clusterName)}${testUrl}`;
+    window.addEventListener('headlamp-credentials-changed', credentialChange);
+    nock(BASE_HTTP_URL).get(path).reply(200, mockResponse, {
+      'X-Headlamp-Auth-Changed': '1',
+    });
+
+    await backendFetch(path);
+
+    expect(credentialChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ cluster: clusterName }),
+      })
+    );
+    window.removeEventListener('headlamp-credentials-changed', credentialChange);
   });
 
   it('does not add backend credentials to non-cluster requests', async () => {
@@ -142,5 +253,60 @@ describe('clusterFetch', () => {
     await expect(clusterFetch(testUrl, { cluster: clusterName })).rejects.toThrow(
       'Code parameter is missing'
     );
+  });
+
+  it('omits stateless kubeconfig headers for discovery-pinned clusters', async () => {
+    const previous = store.getState().config;
+    store.dispatch(
+      setConfig({
+        clusters: {
+          [clusterName]: { name: clusterName, auth_type: '' },
+          spoke: {
+            name: 'spoke',
+            auth_type: '',
+            meta_data: {
+              discoveryOrigin: {
+                cluster: clusterName,
+                resource: {
+                  apiVersion: 'multicluster.x-k8s.io/v1alpha1',
+                  plural: 'clusterprofiles',
+                  namespace: 'fleet',
+                  name: 'spoke',
+                  uid: 'uid-1',
+                },
+                entryKey: 'provider',
+              },
+            },
+          },
+        },
+        isDynamicClusterEnabled: true,
+      })
+    );
+    store.dispatch(setStatelessConfig({ statelessClusters: {} }));
+    (findKubeconfigByClusterName as Mock).mockResolvedValue(kubeconfig);
+    (getUserIdFromLocalStorage as Mock).mockReturnValue(userID);
+
+    let capturedHeaders: Record<string, unknown> = {};
+    nock(BASE_HTTP_URL)
+      .get(`/clusters/${clusterName}${testUrl}`)
+      .reply(function () {
+        capturedHeaders = this.req.headers;
+        return [200, mockResponse];
+      });
+
+    try {
+      await clusterFetch(testUrl, { cluster: clusterName });
+      expect(capturedHeaders.kubeconfig).toBeUndefined();
+      expect(capturedHeaders['x-headlamp-user-id']).toBeUndefined();
+      expect(findKubeconfigByClusterName).not.toHaveBeenCalled();
+    } finally {
+      store.dispatch(
+        setConfig({
+          clusters: previous.clusters,
+          isDynamicClusterEnabled: previous.isDynamicClusterEnabled,
+        })
+      );
+      store.dispatch(setStatelessConfig({ statelessClusters: previous.statelessClusters }));
+    }
   });
 });

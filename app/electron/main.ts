@@ -14,6 +14,23 @@
  * limitations under the License.
  */
 
+import {
+  addToPath,
+  ArtifactHubHeadlampPkg,
+  defaultKubeConfigsDir,
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  getMatchingExtraFiles,
+  getPluginBinDirectories,
+  isExistingDirectory,
+  isPathWithinDirectory,
+  PluginManager,
+  setAppConfigDirName,
+  setExtraFileDownloadsEnabled,
+  setInstallationIntegrityEnabled,
+  setLocalhostDownloadsEnabledForTesting,
+  setPluginDataPath,
+} from '@headlamp-k8s/pluginctl/plugin-management';
 import { ChildProcessWithoutNullStreams, execFileSync, spawn } from 'child_process';
 import dotenv from 'dotenv';
 import {
@@ -41,7 +58,7 @@ import {
   readProductMetadata,
   resolveBuildManifestPath,
 } from '../scripts/build-manifest';
-import { withBackendMemoryDefaults } from './backendMemory';
+import { readMacOSAppId } from '../scripts/product-metadata';
 import {
   observeInternalBackendReady,
   resolveBackendToken,
@@ -50,6 +67,7 @@ import {
 import { createCertificateSetup } from './certificates';
 import { setupClusterRegistrationHandler } from './cluster-registration';
 import { setupDevelopmentPluginsHandlers } from './developmentPlugins';
+import { cleanupGitHubOAuth, setupGitHubOAuth } from './githubOAuth';
 import { startWindowsVMDetection, waitForWindowsVMDetection } from './hardwareAcceleration';
 import i18n from './i18next.config';
 import {
@@ -58,22 +76,15 @@ import {
   readLegalDocument,
 } from './legal-documents';
 import { runListPluginsCommand } from './list-plugins';
+import {
+  type BackendPolicyCommandLine,
+  loadManagedPolicy,
+  logPolicyDiagnostics,
+  spawnBackendWithManagedPolicy,
+} from './managedPolicy';
 import MCPClient from './mcp/MCPClient';
 import { AppMenu, menusToTemplate } from './menu';
 import { filterUserOwnedPids } from './ownedProcesses';
-import {
-  addToPath,
-  ArtifactHubHeadlampPkg,
-  defaultKubeConfigsDir,
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  getMatchingExtraFiles,
-  getPluginBinDirectories,
-  isExistingDirectory,
-  isPathWithinDirectory,
-  PluginManager,
-  setAppConfigDirName,
-} from './plugin-management';
 import { readProtocolScheme } from './protocol';
 import { createProtocolHandler } from './protocolHandler';
 import {
@@ -112,6 +123,12 @@ if (process.env.APPIMAGE) {
 }
 
 setAppConfigDirName(pluginConfigDirName(app.getName(), isDev));
+setPluginDataPath(app.getPath('userData'));
+setExtraFileDownloadsEnabled(true);
+if (process.env.NODE_ENV === 'test') {
+  setLocalhostDownloadsEnabledForTesting(true);
+}
+setInstallationIntegrityEnabled(true);
 
 // On Linux, force the GTK 3 backend. Electron 36+ defaults to GTK 4, which
 // conflicts with GTK 2/3 symbols pulled into the process by IM modules and
@@ -164,6 +181,7 @@ const startUrl = (
   .replace(/\\/g, '/');
 
 const args = yargs(hideBin(process.argv))
+  .parserConfiguration({ 'duplicate-arguments-array': false })
   .command(
     'list-plugins',
     'List all static and user-added plugins.',
@@ -184,6 +202,38 @@ const args = yargs(hideBin(process.argv))
     'watch-plugins-changes': {
       describe: 'Reloads plugins when there are changes to them or their directory',
       type: 'boolean',
+    },
+    'cache-enabled': {
+      describe: 'Enable the backend Kubernetes cache',
+      type: 'boolean',
+    },
+    'default-dark-theme': {
+      describe: 'Default Headlamp theme when the user prefers dark mode',
+      type: 'string',
+    },
+    'default-light-theme': {
+      describe: 'Default Headlamp theme when the user prefers light mode',
+      type: 'string',
+    },
+    'force-theme': {
+      describe: 'Force a specific Headlamp theme',
+      type: 'string',
+    },
+    'log-level': {
+      describe: 'Backend log verbosity',
+      type: 'string',
+    },
+    'node-shell-image': {
+      describe: 'Default image used for node shell pods',
+      type: 'string',
+    },
+    'node-shell-namespace': {
+      describe: 'Default namespace used for node shell pods',
+      type: 'string',
+    },
+    'pod-debug-image': {
+      describe: 'Default image used for pod debug containers',
+      type: 'string',
     },
     port: {
       describe: 'Port for the backend server to listen on',
@@ -873,7 +923,7 @@ async function startServer(
     `--listen-addr=${INTERNAL_BACKEND_HOST}`,
     `--port=${actualPort}`,
     '--app-name',
-    app.getName(),
+    productMetadata?.backendAppName ?? app.getName(),
   ];
   if (!!args.kubeconfig) {
     serverArgs = serverArgs.concat(['--kubeconfig', args.kubeconfig]);
@@ -892,10 +942,6 @@ async function startServer(
   if (!!proxyUrls && proxyUrls.length > 0) {
     serverArgs = serverArgs.concat(['--proxy-urls', proxyUrls.join(',')]);
   }
-  if (args.watchPluginsChanges !== undefined) {
-    serverArgs.push(`--watch-plugins-changes=${args.watchPluginsChanges}`);
-  }
-
   const bundledPlugins = path.join(process.resourcesPath, '.plugins');
 
   // Enable the Helm and dynamic cluster endpoints
@@ -923,6 +969,24 @@ async function startServer(
     // Directory doesn't exist or is not readable — ignore and continue.
   }
 
+  let extendedEnv;
+  try {
+    extendedEnv = await getShellEnv();
+  } catch (error) {
+    console.error('Failed to get shell environment, using default:', error);
+    extendedEnv = process.env;
+  }
+  const managedPolicy = await loadManagedPolicy({
+    userDataPath: app.getPath('userData'),
+    env: extendedEnv,
+    productName: productMetadata?.productName ?? app.getName(),
+    appId: readMacOSAppId(appBuildManifest),
+    backendExecutable: defaultServerFilePath,
+  });
+  if (managedPolicy.adminSettingsPath) {
+    serverArgs.push('--settings', managedPolicy.adminSettingsPath);
+  }
+
   serverArgs = serverArgs.concat([
     '--plugins-dir',
     defaultPluginsDir(),
@@ -933,23 +997,17 @@ async function startServer(
   ]);
 
   serverArgs = serverArgs.concat(flags);
-  console.log('arguments passed to backend server', serverArgs);
-
-  let extendedEnv;
-  try {
-    extendedEnv = await getShellEnv();
-  } catch (error) {
-    console.error('Failed to get shell environment, using default:', error);
-    extendedEnv = process.env;
-  }
-
-  const options = {
-    detached: true,
-    windowsHide: true,
-    env: withBackendMemoryDefaults(extendedEnv),
-  };
-
-  return spawn(serverFilePath, serverArgs, options);
+  const launch = spawnBackendWithManagedPolicy(
+    spawn,
+    serverFilePath,
+    serverArgs,
+    args as BackendPolicyCommandLine,
+    managedPolicy,
+    extendedEnv
+  );
+  console.log('arguments passed to backend server', launch.commandLine);
+  logPolicyDiagnostics(launch.diagnostics);
+  return launch.process;
 }
 
 /**
@@ -1717,7 +1775,6 @@ function startElectron() {
         preload: `${__dirname}/preload.js`,
       },
     });
-    protocolHandler.attachToWebContents(mainWindow.webContents);
     const privatePluginCapabilities = setupRunCmdHandlers(
       mainWindow,
       ipcMain,
@@ -1735,6 +1792,18 @@ function startElectron() {
       isDev ? path.join(__dirname, '..', 'resources') : process.resourcesPath,
       startUrl
     );
+    // Register after command capabilities (absent authorization denies every
+    // request) and before the protocol handler can become ready for this window.
+    setupGitHubOAuth({
+      mainWindow,
+      trustedStartUrl: startUrl,
+      protocolScheme,
+      config: appBuildManifest.githubOAuth,
+      isDev,
+      authorizeGitHubOAuth: privatePluginCapabilities?.authorizeGitHubOAuth,
+      isGitHubOAuthCapabilityLive: privatePluginCapabilities?.isGitHubOAuthCapabilityLive,
+    });
+    protocolHandler.attachToWebContents(mainWindow.webContents);
 
     applyZoom();
 
@@ -1798,6 +1867,8 @@ function startElectron() {
 
     mainWindow.webContents.on('dom-ready', () => {
       const defaultMenu = getDefaultAppMenu();
+      loadFullMenu = false;
+      setMenu(mainWindow, defaultMenu);
       const currentMenu = JSON.parse(JSON.stringify(defaultMenu));
       mainWindow?.webContents.send('currentMenu', currentMenu);
     });
@@ -1813,6 +1884,7 @@ function startElectron() {
     });
 
     mainWindow.on('closed', () => {
+      cleanupGitHubOAuth();
       mainWindow = null;
     });
 
@@ -2107,6 +2179,7 @@ function startElectron() {
     isQuitting = true;
     // Persist any zoom change still waiting on the debounced save.
     flushZoomFactorSave();
+    cleanupGitHubOAuth();
     cleanupHeadlampTray();
     hasTray = false;
     i18n.off('languageChanged');
@@ -2178,14 +2251,17 @@ function attachServerEventHandlers(startedServerProcess: ChildProcessWithoutNull
 }
 
 if (isHeadlessMode) {
-  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')]).then(
-    serverProcess => {
+  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')])
+    .then(serverProcess => {
       attachServerEventHandlers(serverProcess);
 
       // Give 1s for backend to start
       setTimeout(() => shell.openExternal(`http://localhost:${actualPort}`), 1000);
-    }
-  );
+    })
+    .catch(error => {
+      console.error('Failed to start headless server:', error);
+      app.exit(1);
+    });
 } else {
   if (!isRunningScript) {
     startElectron();

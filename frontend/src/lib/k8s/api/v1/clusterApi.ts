@@ -24,25 +24,69 @@ import store from '../../../../redux/stores/store';
 import { storeStatelessClusterKubeconfig } from '../../../../stateless';
 import { deleteClusterKubeconfig } from '../../../../stateless/deleteClusterKubeconfig';
 import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
-import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
+import { updateStatelessClusterKubeconfig } from '../../../../stateless/updateStatelessClusterKubeconfig';
 import { getCluster, getSelectedClusters } from '../../../cluster';
+import { queryClient } from '../../../queryClient';
 import type { Cluster } from '../../cluster';
+import { getClusterConfig } from '../../clusterAuthType';
+import { ApiError } from '../v2/ApiError';
 import type { ClusterRequest } from './clusterRequests';
 import { clusterRequest, post, request } from './clusterRequests';
 import { JSON_HEADERS } from './constants';
 
 /**
- * Test authentication for the given cluster.
- * Will throw an error if the user is not authenticated.
+ * Test authentication using Kubernetes' effective identity for OIDC-labelled clusters.
+ * Exact anonymous identity rejects with 401; HTTP 401/403 retain caller login handling,
+ * including for restricted authenticated users denied SelfSubjectReview.
+ * Only 404 falls back to the legacy SSRR check, which can still succeed anonymously.
+ * Known non-OIDC clusters retain SSRR. Probes never clear credentials.
  */
 export async function testAuth(cluster = '', namespace = 'default', timeout = 5 * 1000) {
-  const spec = { namespace };
-  const clusterName = cluster || getCluster();
+  const clusterName = cluster || getCluster() || '';
+  const clusterConfig = clusterName ? getClusterConfig(clusterName) : undefined;
+  if (!clusterConfig) {
+    throw new ApiError('Cluster configuration unavailable', { status: 503 });
+  }
 
-  return post('/apis/authorization.k8s.io/v1/selfsubjectrulesreviews', { spec }, false, {
-    timeout,
-    cluster: clusterName,
-  });
+  if (clusterConfig.auth_type === 'oidc') {
+    let review;
+    try {
+      review = await post(
+        '/apis/authentication.k8s.io/v1/selfsubjectreviews',
+        { apiVersion: 'authentication.k8s.io/v1', kind: 'SelfSubjectReview' },
+        false,
+        { timeout, cluster: clusterName }
+      );
+    } catch (error) {
+      if ((error as ApiError).status !== 404) {
+        throw error;
+      }
+    }
+
+    if (review !== undefined) {
+      const username = review?.status?.userInfo?.username;
+      if (typeof username !== 'string' || !username.trim()) {
+        throw new ApiError('Invalid SelfSubjectReview identity', {
+          status: 502,
+          cluster: clusterName,
+        });
+      }
+      if (username === 'system:anonymous') {
+        throw new ApiError('not authenticated', { status: 401, cluster: clusterName });
+      }
+      return review;
+    }
+  }
+
+  return post(
+    '/apis/authorization.k8s.io/v1/selfsubjectrulesreviews',
+    { spec: { namespace } },
+    false,
+    {
+      timeout,
+      cluster: clusterName,
+    }
+  );
 }
 
 /**
@@ -143,6 +187,8 @@ export async function setCluster(clusterReq: ClusterRequest) {
 
   if (kubeconfig) {
     await storeStatelessClusterKubeconfig(kubeconfig);
+    // Explicit user import can replace credentials even when public config is unchanged.
+    queryClient.resetQueries({ queryKey: ['auth'] });
     return request(
       '/parseKubeConfig',
       {
@@ -265,10 +311,12 @@ export function getClusterDefaultNamespace(cluster: string, checkSettings?: bool
  *
  * Note: Currently, the use for the optional clusterID is only for the clusterID for non-dynamic clusters.
  * It is not needed or used for dynamic clusters.
- * @param cluster
- * @param newClusterName
- * @param source
- * @param clusterID
+ * @param cluster - The name of the cluster to rename.
+ * @param newClusterName - The new name for the cluster.
+ * @param source - The source of the cluster, either 'kubeconfig' or 'dynamic_cluster'.
+ * @param clusterID - The ID for a cluster, composed of the kubeconfig path and cluster name.
+ * @returns The updated cluster config: parsed locally for a stateless
+ *   cluster, or the backend's config response otherwise.
  */
 export async function renameCluster(
   /** The name of the cluster to rename */
@@ -280,7 +328,6 @@ export async function renameCluster(
   /** The ID for a cluster, composed of the kubeconfig path and cluster name */
   clusterID?: string
 ) {
-  let stateless = false;
   let kubeconfig;
   let renameURL = `/cluster/${cluster}`;
 
@@ -290,7 +337,17 @@ export async function renameCluster(
     renameURL = `/cluster/${cluster}`;
 
     if (kubeconfig !== null) {
-      stateless = true;
+      await updateStatelessClusterKubeconfig(kubeconfig, newClusterName, cluster);
+      let updatedKubeconfig = await findKubeconfigByClusterName(newClusterName, clusterID);
+      if (updatedKubeconfig === null) {
+        updatedKubeconfig = await findKubeconfigByClusterName(cluster, clusterID);
+      }
+
+      if (updatedKubeconfig === null) {
+        throw new Error('Renamed stateless cluster was not found in local storage');
+      }
+
+      return parseKubeConfig({ kubeconfig: updatedKubeconfig });
     }
   }
 
@@ -303,9 +360,8 @@ export async function renameCluster(
       headers: {
         ...headers,
         ...getHeadlampAPIHeaders(),
-        ...(stateless ? { 'X-HEADLAMP-USER-ID': getUserIdFromLocalStorage() } : {}),
       },
-      body: JSON.stringify({ newClusterName, source, stateless }),
+      body: JSON.stringify({ newClusterName, source, stateless: false }),
     },
     false,
     false

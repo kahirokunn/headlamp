@@ -21,6 +21,7 @@ import {
   filterPod,
   getMaxContainerCpuLimitPercent,
   getMaxContainerMemoryLimitPercent,
+  getPodStatusFilterValues,
   makePodStatusLabel,
   PodListRenderer,
   resourceCellValue,
@@ -59,6 +60,18 @@ vi.mock('../common', () => ({
   CreateResourceButton: () => null,
 }));
 
+vi.mock('../common/Tooltip', async importOriginal => {
+  const original = await importOriginal();
+  if (typeof original !== 'object' || original === null) {
+    throw new Error('Tooltip module is not an object');
+  }
+
+  return {
+    ...original,
+    TooltipIcon: ({ children }: any) => <div>{children}</div>,
+  };
+});
+
 vi.mock('../common/Resource/ResourceListView', () => ({
   default: (props: any) => {
     listViewProps.current = props;
@@ -76,6 +89,18 @@ vi.mock('../common/Resource/ResourceTable', () => ({
 }));
 
 describe('PodListRenderer', () => {
+  it('preserves incomplete snapshot state for derived empty pod rows', () => {
+    const error = new Error('initial pod LIST failed') as any;
+
+    render(
+      <PodListRenderer pods={[]} metrics={null} errors={[error]} hasCompleteSnapshot={false} />
+    );
+
+    expect(listViewProps.current.data).toEqual([]);
+    expect(listViewProps.current.errors).toEqual([error]);
+    expect(listViewProps.current.hasCompleteSnapshot).toBe(false);
+  });
+
   it('shows loaded counts and disables load more while a page is loading', async () => {
     let finishLoading!: () => void;
     const onLoadMore = vi.fn(() => new Promise<void>(resolve => (finishLoading = resolve)));
@@ -269,6 +294,17 @@ describe('getMaxContainerCpuLimitPercent', () => {
     expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(0);
   });
 
+  it('returns 0 for a Pod-level limit when container metrics are absent', () => {
+    const pod = {
+      spec: {
+        resources: { limits: { cpu: '1' } },
+        containers: [{ name: 'app' }],
+      },
+    } as any;
+
+    expect(getMaxContainerCpuLimitPercent(pod, { jsonData: {} } as any)).toBe(0);
+  });
+
   it('evaluates boundary at 94.9% vs 95% CPU limit', () => {
     const pod = {
       spec: {
@@ -359,6 +395,43 @@ describe('getMaxContainerCpuLimitPercent', () => {
     // app is 10%, init-sidecar is 48m / 50m = 96% -> returns 96%
     expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(96);
   });
+
+  it('includes the Pod-level CPU limit in aggregate usage', () => {
+    const pod = {
+      spec: {
+        resources: { limits: { cpu: '1' } },
+        containers: [
+          { name: 'app', resources: {} },
+          { name: 'sidecar', resources: {} },
+        ],
+      },
+    } as any;
+    const metric = {
+      jsonData: {
+        containers: [
+          { name: 'app', usage: { cpu: '500m' } },
+          { name: 'sidecar', usage: { cpu: '450m' } },
+        ],
+      },
+    } as any;
+
+    expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(95);
+  });
+
+  it('uses the applied Pod CPU limit while a resize is pending', () => {
+    const pod = {
+      spec: { resources: { limits: { cpu: '2' } }, containers: [{ name: 'app' }] },
+      status: { resources: { limits: { cpu: '1' } } },
+    } as any;
+    const metric = { jsonData: { containers: [{ name: 'app', usage: { cpu: '960m' } }] } } as any;
+    expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(96);
+    delete pod.status.resources;
+    expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(48);
+    pod.status.resources = { limits: {} };
+    expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(0);
+    pod.status.resources = {};
+    expect(getMaxContainerCpuLimitPercent(pod, metric)).toBe(0);
+  });
 });
 
 describe('getMaxContainerMemoryLimitPercent', () => {
@@ -376,6 +449,17 @@ describe('getMaxContainerMemoryLimitPercent', () => {
 
     expect(getMaxContainerMemoryLimitPercent(pod, undefined)).toBe(0);
     expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(0);
+  });
+
+  it('returns 0 for a Pod-level limit when container metrics are absent', () => {
+    const pod = {
+      spec: {
+        resources: { limits: { memory: '1Gi' } },
+        containers: [{ name: 'app' }],
+      },
+    } as any;
+
+    expect(getMaxContainerMemoryLimitPercent(pod, { jsonData: {} } as any)).toBe(0);
   });
 
   it('evaluates boundary at 74.9% vs 75% and 89.9% vs 90% memory limits', () => {
@@ -456,6 +540,45 @@ describe('getMaxContainerMemoryLimitPercent', () => {
     // app is 10%, init-sidecar is 45Mi / 50Mi = 90% -> returns 90%
     expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(90);
   });
+
+  it('includes the Pod-level memory limit in aggregate usage', () => {
+    const pod = {
+      spec: {
+        resources: { limits: { memory: '1Gi' } },
+        containers: [
+          { name: 'app', resources: {} },
+          { name: 'sidecar', resources: {} },
+        ],
+      },
+    } as any;
+    const metric = {
+      jsonData: {
+        containers: [
+          { name: 'app', usage: { memory: '512Mi' } },
+          { name: 'sidecar', usage: { memory: '256Mi' } },
+        ],
+      },
+    } as any;
+
+    expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(75);
+  });
+
+  it('uses the applied Pod memory limit while a resize is pending', () => {
+    const pod = {
+      spec: { resources: { limits: { memory: '2Gi' } }, containers: [{ name: 'app' }] },
+      status: { resources: { limits: { memory: '1Gi' } } },
+    } as any;
+    const metric = {
+      jsonData: { containers: [{ name: 'app', usage: { memory: '768Mi' } }] },
+    } as any;
+    expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(75);
+    delete pod.status.resources;
+    expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(37.5);
+    pod.status.resources = { limits: {} };
+    expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(0);
+    pod.status.resources = {};
+    expect(getMaxContainerMemoryLimitPercent(pod, metric)).toBe(0);
+  });
 });
 
 describe('PodListRenderer resource columns', () => {
@@ -528,6 +651,77 @@ describe('PodListRenderer resource columns', () => {
     expect(memory.sort(small, large)).toBeLessThan(0);
     expect(cpu.sort(small, large)).toBeLessThan(0);
   });
+
+  it('does not crash when PodMetrics omits containers', () => {
+    const pod = makePod('web');
+    const metric = {
+      ...makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi']),
+      jsonData: {},
+    } as any;
+    const { cpu, memory } = renderColumns([pod], [metric]);
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+    expect(cpu.sort(pod, pod)).toBe(0);
+    expect(memory.sort(pod, pod)).toBe(0);
+  });
+
+  it('does not crash when a container metric omits usage', () => {
+    const pod = makePod('web');
+    const metric = {
+      ...makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi']),
+      jsonData: {
+        containers: [{ name: 'app', usage: { cpu: '40m', memory: '40Mi' } }, { name: 'sidecar' }],
+      },
+    } as any;
+    const { cpu, memory } = renderColumns([pod], [metric]);
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+  });
+
+  it('does not crash when pod.spec.containers is missing', () => {
+    const pod = {
+      cluster: 'test',
+      getName: () => 'web',
+      getNamespace: () => 'default',
+      spec: {},
+    } as unknown as Pod;
+    const { cpu, memory } = renderColumns(
+      [pod],
+      [makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi'])]
+    );
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+    expect(cpu.getValue(pod)).toContain(':0');
+    expect(memory.getValue(pod)).toContain(':0');
+  });
+
+  it('uses applied Pod resources in CPU and memory tooltips during resize', () => {
+    const pod = makePod('web');
+    pod.spec.containers = [{ name: 'app' }, { name: 'sidecar' }] as any;
+    pod.spec.resources = { limits: { cpu: '2', memory: '2Gi' } };
+    (pod as any).status = { resources: { limits: { cpu: '1', memory: '1Gi' } } };
+    const { cpu, memory } = renderColumns(
+      [pod],
+      [makeMetrics('web', ['960m', '768Mi'], ['0', '0'])]
+    );
+    render(
+      <>
+        {cpu.render(pod)}
+        {memory.render(pod)}
+      </>
+    );
+    expect(screen.getByText(/Limit: 96\.0%/)).toBeInTheDocument();
+    expect(screen.getByText(/Limit: 75\.0%/)).toBeInTheDocument();
+  });
 });
 
 describe('resourceCellValue', () => {
@@ -545,23 +739,101 @@ describe('resourceCellValue', () => {
 });
 
 describe('PodListRenderer status column', () => {
-  it('makes the supplemental OOMKilled status searchable', () => {
-    const pod = {
+  function makeStatusPod(
+    name: string,
+    {
+      phase = 'Running',
+      reason = 'Running',
+      ready = 'True',
+      oomKilled = false,
+    }: { phase?: string; reason?: string; ready?: string; oomKilled?: boolean } = {}
+  ) {
+    return {
       cluster: 'test',
-      getName: () => 'web',
+      getName: () => name,
       getNamespace: () => 'default',
-      getDetailedStatus: () => ({ reason: 'CrashLoopBackOff', message: 'Back-off restarting' }),
+      getDetailedStatus: () => ({ reason, message: '' }),
       spec: { containers: [{ name: 'app' }] },
       status: {
-        phase: 'Running',
-        containerStatuses: [{ lastState: { terminated: { reason: 'OOMKilled' } } }],
+        phase,
+        conditions: ready ? [{ type: 'Ready', status: ready }] : [],
+        containerStatuses: oomKilled
+          ? [{ lastState: { terminated: { reason: 'OOMKilled' } } }]
+          : [],
       },
     } as unknown as Pod;
+  }
+
+  it('makes the supplemental OOMKilled status searchable', () => {
+    const pod = makeStatusPod('web', { reason: 'CrashLoopBackOff', oomKilled: true });
 
     render(<PodListRenderer pods={[pod]} metrics={null} hideCreateButton />);
     const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
 
     expect(status.getValue(pod)).toContain('OOMKilled');
+  });
+
+  it('exposes clean human-readable status values via getUniqueValues without eager filterSelectOptions', () => {
+    const readyPod = makeStatusPod('ready', { reason: 'Running', ready: 'True' });
+    const notReadyPod = makeStatusPod('not-ready', { reason: 'Running', ready: 'False' });
+    const oomPod = makeStatusPod('oom', { reason: 'Running', ready: 'True', oomKilled: true });
+    const pendingPod = makeStatusPod('pending', { phase: 'Pending', reason: 'Pending', ready: '' });
+
+    render(
+      <PodListRenderer
+        pods={[readyPod, notReadyPod, oomPod, pendingPod]}
+        metrics={null}
+        hideCreateButton
+      />
+    );
+    const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
+
+    expect(status.filterSelectOptions).toBeUndefined();
+    expect(status.getUniqueValues(readyPod)).toEqual(['Running']);
+    expect(status.getUniqueValues(notReadyPod)).toEqual(['Running']);
+    expect(status.getUniqueValues(oomPod)).toEqual(['Running', 'OOMKilled']);
+    expect(status.getUniqueValues(pendingPod)).toEqual(['Pending']);
+  });
+
+  it('filters pods by selected status labels including supplemental OOMKilled', () => {
+    const readyPod = makeStatusPod('ready', { reason: 'Running', ready: 'True' });
+    const notReadyPod = makeStatusPod('not-ready', { reason: 'Running', ready: 'False' });
+    const oomPod = makeStatusPod('oom', { reason: 'Running', ready: 'True', oomKilled: true });
+    const pendingPod = makeStatusPod('pending', { phase: 'Pending', reason: 'Pending', ready: '' });
+
+    render(
+      <PodListRenderer
+        pods={[readyPod, notReadyPod, oomPod, pendingPod]}
+        metrics={null}
+        hideCreateButton
+      />
+    );
+    const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
+    const matches = (pod: Pod, selected: string[]) =>
+      status.filterFn({ original: pod }, 'status', selected);
+
+    expect(matches(readyPod, ['Running'])).toBe(true);
+    expect(matches(notReadyPod, ['Running'])).toBe(true);
+    expect(matches(oomPod, ['Running'])).toBe(true);
+    expect(matches(pendingPod, ['Running'])).toBe(false);
+
+    expect(matches(oomPod, ['OOMKilled'])).toBe(true);
+    expect(matches(readyPod, ['OOMKilled'])).toBe(false);
+
+    expect(matches(pendingPod, ['Pending', 'OOMKilled'])).toBe(true);
+    expect(matches(oomPod, ['Pending', 'OOMKilled'])).toBe(true);
+    expect(matches(readyPod, ['Pending', 'OOMKilled'])).toBe(false);
+
+    expect(matches(pendingPod, [])).toBe(true);
+  });
+
+  it('does not duplicate OOMKilled when the detailed reason already ends with OOMKilled', () => {
+    const initOomPod = makeStatusPod('init-oom', {
+      phase: 'Pending',
+      reason: 'Init:OOMKilled',
+      oomKilled: true,
+    });
+    expect(getPodStatusFilterValues(initOomPod)).toEqual(['Init:OOMKilled']);
   });
 });
 

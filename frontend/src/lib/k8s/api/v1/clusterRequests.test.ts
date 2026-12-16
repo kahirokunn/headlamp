@@ -18,6 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, Mock, vi } from 'vitest';
 import { addBackstageAuthHeaders } from '../../../../helpers/addBackstageAuthHeaders';
 import { setBackendToken } from '../../../../helpers/getHeadlampAPIHeaders';
 import { isBackstage } from '../../../../helpers/isBackstage';
+import { setConfig, setStatelessConfig } from '../../../../redux/configSlice';
+import store from '../../../../redux/stores/store';
 import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
 import { clusterRequest } from './clusterRequests';
@@ -80,6 +82,34 @@ describe('clusterRequest transports', () => {
     expect(headers.get('X-HEADLAMP-USER-ID')).toBe('desktop-user');
   });
 
+  it('retries a stateless request once after establishing a dynamic owner session', async () => {
+    vi.mocked(findKubeconfigByClusterName).mockResolvedValue('encoded-kubeconfig');
+    (fetch as Mock)
+      .mockResolvedValueOnce(
+        new Response('authentication required', {
+          status: 401,
+          headers: { 'X-Headlamp-Dynamic-Owner': 'required' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ clusters: [{ name: 'main', meta_data: {} }] }), {
+          status: 200,
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ kind: 'PodList' }), { status: 200 }));
+
+    await expect(clusterRequest('/api/v1/pods', { cluster: 'stateless-cluster' })).resolves.toEqual(
+      { kind: 'PodList' }
+    );
+
+    const urls = (fetch as Mock).mock.calls.map(([url]) => String(url));
+    expect(urls).toHaveLength(4);
+    expect(urls[1]).toMatch(/\/config$/);
+    expect(urls[2]).toMatch(/\/clusters\/main\/dynamic-owner-session$/);
+    expect(urls[3]).toContain('/clusters/stateless-cluster/api/v1/pods');
+  });
+
   it('adds the backend token to requests without a cluster', async () => {
     (fetch as Mock).mockResolvedValue(
       new Response(JSON.stringify({ clusters: [] }), { status: 200 })
@@ -105,6 +135,30 @@ describe('clusterRequest transports', () => {
     const headers = new Headers((fetch as Mock).mock.lastCall![1].headers);
     expect(headers.get('X-HEADLAMP_BACKEND-TOKEN')).toBe('desktop-token');
     expect([...headers.keys()].filter(name => name === 'x-headlamp_backend-token')).toHaveLength(1);
+  });
+
+  it.each([200, 403])('signals refreshed credentials for v1 status %s responses', async status => {
+    const credentialChange = vi.fn();
+    window.addEventListener('headlamp-credentials-changed', credentialChange);
+    (fetch as Mock).mockResolvedValue(
+      new Response(JSON.stringify({ message: status === 200 ? 'ok' : 'Denied' }), {
+        status,
+        headers: { 'X-Headlamp-Auth-Changed': '1' },
+      })
+    );
+
+    const request = clusterRequest('/api/v1/pods', { cluster: 'desktop-cluster' });
+    if (status === 200) {
+      await request;
+    } else {
+      await expect(request).rejects.toBeDefined();
+    }
+    expect(credentialChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ cluster: 'desktop-cluster' }),
+      })
+    );
+    window.removeEventListener('headlamp-credentials-changed', credentialChange);
   });
 
   it('preserves the backend token when Backstage headers are added', async () => {
@@ -181,5 +235,59 @@ describe('clusterRequest transports', () => {
     );
 
     await expect(clusterRequest('/config', { signal: caller.signal })).rejects.toBe(abortError);
+  });
+
+  it('omits stateless kubeconfig headers for discovery-pinned clusters', async () => {
+    const previous = store.getState().config;
+    store.dispatch(
+      setConfig({
+        clusters: {
+          management: { name: 'management', auth_type: '' },
+          spoke: {
+            name: 'spoke',
+            auth_type: '',
+            meta_data: {
+              discoveryOrigin: {
+                cluster: 'management',
+                resource: {
+                  apiVersion: 'multicluster.x-k8s.io/v1alpha1',
+                  plural: 'clusterprofiles',
+                  namespace: 'fleet',
+                  name: 'spoke',
+                  uid: 'uid-1',
+                },
+                entryKey: 'provider',
+              },
+            },
+          },
+        },
+        isDynamicClusterEnabled: true,
+      })
+    );
+    store.dispatch(setStatelessConfig({ statelessClusters: {} }));
+    (findKubeconfigByClusterName as Mock).mockResolvedValue('browser-kubeconfig');
+    (getUserIdFromLocalStorage as Mock).mockReturnValue('browser-user');
+    (fetch as Mock).mockResolvedValue({
+      ok: true,
+      headers: new Headers(),
+      json: () => Promise.resolve({ ok: true }),
+    } as Response);
+
+    try {
+      await clusterRequest('/api/v1/pods', { cluster: 'management' });
+      const [, init] = (fetch as Mock).mock.calls[0];
+      const headers = new Headers(init.headers);
+      expect(headers.get('KUBECONFIG')).toBeNull();
+      expect(headers.get('X-HEADLAMP-USER-ID')).toBeNull();
+      expect(findKubeconfigByClusterName).not.toHaveBeenCalled();
+    } finally {
+      store.dispatch(
+        setConfig({
+          clusters: previous.clusters,
+          isDynamicClusterEnabled: previous.isDynamicClusterEnabled,
+        })
+      );
+      store.dispatch(setStatelessConfig({ statelessClusters: previous.statelessClusters }));
+    }
   });
 });

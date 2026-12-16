@@ -14,6 +14,16 @@
  * limitations under the License.
  */
 
+import {
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  preparedPluginScriptsPath,
+  preparePluginExecutable,
+  preparePluginScript,
+  removePreparedPluginExecutable,
+  removePreparedPluginScript,
+  verifyPluginInstallationIntegrity,
+} from '@headlamp-k8s/pluginctl/plugin-management';
 import { ChildProcessWithoutNullStreams } from 'child_process';
 import spawn from 'cross-spawn';
 import { BrowserWindow, dialog } from 'electron';
@@ -23,16 +33,6 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'path';
 import i18n from './i18next.config';
-import {
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  PREPARED_PLUGIN_SCRIPTS_PATH,
-  preparePluginExecutable,
-  preparePluginScript,
-  removePreparedPluginExecutable,
-  removePreparedPluginScript,
-  verifyPluginInstallationIntegrity,
-} from './plugin-management';
 import { isRunCommandAllowed, RunCommandGrant } from './runCommandPolicy';
 import { isTrustedDocumentUrl } from './secureStorage';
 import { loadSettings, saveSettings, SETTINGS_PATH } from './settings';
@@ -98,6 +98,8 @@ export interface ProductPluginCommandPolicy {
     /** Verified external-tool IDs consumed by this provider. */
     tools: Record<string, string>;
   }>;
+  /** Whether this exact plugin identity may use the product's GitHub OAuth client. */
+  githubOAuth?: boolean;
 }
 
 // Keep these IPC contract interfaces in sync with frontend/src/plugin/commandCapabilities.ts.
@@ -165,6 +167,8 @@ export interface PluginCommandCapability {
   capability: string;
   /** Provider IDs this exact plugin identity may invoke. */
   clusterRegistrationProviders: string[];
+  /** Present and true only when this plugin identity may use GitHub OAuth. */
+  githubOAuth?: boolean;
 }
 
 /** Command capability state retained only by Electron's main process. */
@@ -856,6 +860,7 @@ export function createProductCommandCapabilities(
       clusterRegistrationProviders: (policy.clusterRegistrationProviders ?? []).map(
         provider => provider.id
       ),
+      ...(policy.githubOAuth === true && { githubOAuth: true }),
     });
     capabilityRegistry.set(capability, { ...policy, webContentsId });
   }
@@ -1236,7 +1241,7 @@ export function runScript() {
   const baseDir = path.resolve(defaultPluginsDir());
   const userPluginsDir = path.resolve(defaultUserPluginsDir());
   const staticPluginsDir = path.resolve(path.join(process.resourcesPath, '.plugins'));
-  const preparedScriptsDir = path.resolve(PREPARED_PLUGIN_SCRIPTS_PATH);
+  const preparedScriptsDir = path.resolve(preparedPluginScriptsPath());
   const scriptPath = path.resolve(process.argv[1]);
 
   const isWithin = (root: string) => {
@@ -1277,6 +1282,13 @@ export interface PrivatePluginCapabilities {
     providerId: string,
     capability: string
   ): NonNullable<ProductPluginCommandPolicy['clusterRegistrationProviders']>[number] | undefined;
+  /** Authenticates a trusted main-frame request for a capability granted GitHub OAuth. */
+  authorizeGitHubOAuth(event: Electron.IpcMainInvokeEvent, capability: string): boolean;
+  /**
+   * Reports whether a capability still holds the GitHub OAuth grant for the current
+   * main-window document, for asynchronous completions without a live IPC sender.
+   */
+  isGitHubOAuthCapabilityLive(capability: string): boolean;
 }
 
 /**
@@ -1412,6 +1424,30 @@ export function setupRunCmdHandlers(
         return undefined;
       }
       return registered.clusterRegistrationProviders?.find(provider => provider.id === providerId);
+    },
+    authorizeGitHubOAuth(event, capability) {
+      const registered =
+        typeof capability === 'string' ? capabilityRegistry.get(capability) : undefined;
+      return (
+        registered?.githubOAuth === true &&
+        registered.webContentsId === event.sender.id &&
+        event.sender === mainWindow.webContents &&
+        event.senderFrame === mainWindow.webContents.mainFrame &&
+        (trustedStartUrl === undefined ||
+          isTrustedDocumentUrl(event.senderFrame.url, trustedStartUrl))
+      );
+    },
+    isGitHubOAuthCapabilityLive(capability) {
+      // Reads the current registry and document; navigation and window close revoke.
+      const registered =
+        typeof capability === 'string' ? capabilityRegistry.get(capability) : undefined;
+      return (
+        registered?.githubOAuth === true &&
+        !mainWindow.isDestroyed() &&
+        registered.webContentsId === mainWindow.webContents.id &&
+        (trustedStartUrl === undefined ||
+          isTrustedDocumentUrl(mainWindow.webContents.mainFrame.url, trustedStartUrl))
+      );
     },
   };
 }

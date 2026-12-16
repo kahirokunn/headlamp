@@ -40,6 +40,7 @@ import {
   validateBuildManifest,
   verifyPackagedResources,
 } from '../scripts/build-manifest.ts';
+import { readMacOSAppId } from '../scripts/product-metadata.ts';
 import {
   applyEnabledByDefault,
   bundledPluginExecutablePaths,
@@ -590,6 +591,23 @@ describe('product metadata', () => {
     expect(() => applyProductMetadata({}, manifest)).toThrow('Build manifest must be an object');
   });
 
+  describe('macOS app ID', () => {
+    it('prefers the platform-specific app ID over the product app ID', () => {
+      expect(
+        readMacOSAppId({
+          product: { appId: 'io.example.product' },
+          platforms: { mac: { appId: 'io.example.mac' } },
+        })
+      ).toBe('io.example.mac');
+    });
+
+    it('falls back to the product app ID without a macOS override', () => {
+      expect(readMacOSAppId({ product: { appId: 'io.example.product' } })).toBe(
+        'io.example.product'
+      );
+    });
+  });
+
   it('preserves the configuration when product metadata is absent', () => {
     const defaults = { appId: 'io.headlamp', productName: 'Headlamp' };
 
@@ -621,6 +639,7 @@ describe('product metadata', () => {
           name: 'example-desktop',
           companyName: 'Example Company',
           productName: 'Example Desktop',
+          backendAppName: 'Example backend',
           version: '1.2.3',
           appId: 'io.example.desktop',
           artifactName: '${name}-${version}.${ext}',
@@ -660,14 +679,77 @@ describe('product metadata', () => {
     });
   });
 
-  it.each(['name', 'companyName', 'productName', 'version', 'appId', 'artifactName', 'trayIcon'])(
-    'rejects a non-string product.%s',
-    field => {
-      expect(() => applyProductMetadata({}, { product: { [field]: 1 } })).toThrow(
-        `Build manifest product.${field} must be a string`
-      );
+  it('keeps the backend name out of Electron Builder identity', () => {
+    const defaults = { productName: 'Example Desktop', appId: 'io.example.desktop' };
+    expect(
+      applyProductMetadata(defaults, { product: { backendAppName: 'Example backend' } })
+    ).toEqual({ ...defaults, extraMetadata: {} });
+  });
+
+  it.each([
+    '',
+    '   ',
+    '\t',
+    'Example\nbackend',
+    'Example\rbackend',
+    'Example\0backend',
+    'Example\x7f',
+    'Exámple',
+  ])('rejects an invalid backend name during packaging: %j', backendAppName => {
+    expect(() => applyProductMetadata({}, { product: { backendAppName } })).toThrow(
+      'Build manifest product.backendAppName must be non-blank printable ASCII'
+    );
+  });
+
+  it('validates backend names when Electron Builder loads its configuration', () => {
+    const manifestFile = temporaryFile(JSON.stringify({ product: { backendAppName: '' } }));
+    // A separate process avoids Electron Builder's configuration module cache.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          '-e',
+          `
+        require('app-builder-lib/out/util/config/config')
+          .getConfig(${JSON.stringify(appPath)}, 'electron-builder.config.ts', {})
+          .catch(error => { console.error(error.message); process.exit(1); });
+      `,
+        ],
+        {
+          cwd: appPath,
+          env: { ...process.env, HEADLAMP_BUILD_MANIFEST: manifestFile },
+          stdio: 'pipe',
+        }
+      )
+    ).toThrow('Build manifest product.backendAppName');
+  });
+
+  it('declares backend name constraints in the build manifest schema', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    expect(validate({ product: {} })).toBe(true);
+    expect(validate({ product: { backendAppName: 'Example backend' } })).toBe(true);
+    for (const backendAppName of [1, null, '', '  ', '\t', 'Example\nbackend', 'Exámple']) {
+      expect(validate({ product: { backendAppName } })).toBe(false);
     }
-  );
+  });
+
+  it.each([
+    'name',
+    'companyName',
+    'productName',
+    'backendAppName',
+    'version',
+    'appId',
+    'artifactName',
+    'trayIcon',
+  ])('rejects a non-string product.%s', field => {
+    expect(() => applyProductMetadata({}, { product: { [field]: 1 } })).toThrow(
+      `Build manifest product.${field} must be a string`
+    );
+  });
 
   it('declares product company metadata in the build manifest schema', () => {
     const schema = JSON.parse(
@@ -950,6 +1032,81 @@ describe('packaged resource verification', () => {
 });
 
 describe('build manifest selection', () => {
+  it('validates the optional GitHub OAuth client configuration', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    const valid = { clientId: 'Iv23liExample', clientSecret: '0123abcd' };
+    for (const [githubOAuth, isValid] of [
+      [undefined, true],
+      [valid, true],
+      [null, false],
+      [[], false],
+      ['client', false],
+      [{ clientId: 'Iv23liExample' }, false],
+      [{ ...valid, clientSecret: '' }, false],
+      [{ ...valid, clientId: 42 }, false],
+      [{ ...valid, clientId: 'bad id' }, false],
+      [{ ...valid, clientId: 'a'.repeat(257) }, false],
+      [{ ...valid, clientSecret: 'a'.repeat(257) }, false],
+      [{ ...valid, scope: 'repo' }, false],
+    ] as const) {
+      const manifest = githubOAuth === undefined ? {} : { githubOAuth };
+      expect(validate(manifest)).toBe(isValid);
+      if (isValid) expect(() => validateBuildManifest(manifest)).not.toThrow();
+      else expect(() => validateBuildManifest(manifest)).toThrow('githubOAuth');
+    }
+  });
+
+  it('loads an optional GitHub OAuth grant for exact plugin identities', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    const policy = (pluginLocation: string, githubOAuth?: unknown) => ({
+      runCommands: [
+        {
+          environment: 'production',
+          pluginLocation,
+          plugins: [{ bundleName: 'example-plugin', packageName: '@example/plugin' }],
+          commands: [{ tool: 'examplectl', args: ['list'] }],
+          ...(githubOAuth !== undefined && { githubOAuth }),
+        },
+      ],
+    });
+
+    expect(validate(policy('shipped', true))).toBe(true);
+    expect(
+      productPluginCommandPolicies(validateBuildManifest(policy('shipped', true)), 'production')
+    ).toEqual([expect.objectContaining({ githubOAuth: true })]);
+    for (const githubOAuth of [undefined, false]) {
+      expect(validate(policy('shipped', githubOAuth))).toBe(true);
+      expect(
+        productPluginCommandPolicies(
+          validateBuildManifest(policy('shipped', githubOAuth)),
+          'production'
+        )[0]
+      ).not.toHaveProperty('githubOAuth');
+    }
+    expect(validate(policy('shipped', 'yes'))).toBe(false);
+    expect(() => validateBuildManifest(policy('shipped', 'yes'))).toThrow(
+      'runCommands[0].githubOAuth'
+    );
+    const userPolicy = {
+      runCommands: [
+        {
+          ...policy('user', true).runCommands[0],
+          environment: 'development',
+        },
+      ],
+    };
+    expect(validate(userPolicy)).toBe(false);
+    expect(() => validateBuildManifest(userPolicy)).toThrow(
+      'cannot grant GitHub OAuth to user plugins'
+    );
+  });
+
   it('loads with the native TypeScript type-stripping runtime', () => {
     const moduleUrl = pathToFileURL(path.join(appPath, 'scripts/build-manifest.ts')).href;
 

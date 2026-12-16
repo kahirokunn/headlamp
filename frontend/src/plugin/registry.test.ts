@@ -18,6 +18,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyBackendThemeConfig } from '../components/App/themeSlice';
 import reducers from '../redux/reducers/reducers';
+import { setPluginSettings } from './pluginsSlice';
 
 let activeStore: any;
 
@@ -36,11 +37,117 @@ vi.mock('../components/resourceMap/sources/definitions/relationIds', () => ({
 }));
 
 import {
+  registerAppBarAction,
   registerAppTheme,
   registerClusterEmptyState,
   registerClusterProviderDeleteHandler,
+  registerPluginSettings,
   registerResourceRelationProvider,
 } from './registry';
+
+describe('registerPluginSettings', () => {
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    activeStore = configureStore({ reducer: reducers });
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+  });
+
+  it('warns when a loaded plugin does not describe its settings with a schema', () => {
+    activeStore.dispatch(
+      setPluginSettings([
+        {
+          name: 'schema-less-plugin',
+          description: '',
+          homepage: '',
+        },
+      ])
+    );
+
+    registerPluginSettings('schema-less-plugin', null);
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('without headlamp.settingsSchema')
+    );
+  });
+
+  it('does not warn when the plugin provides a settings schema', () => {
+    activeStore.dispatch(
+      setPluginSettings([
+        {
+          name: 'schema-plugin',
+          description: '',
+          homepage: '',
+          headlamp: {
+            settingsSchema: {
+              type: 'object',
+              properties: { endpoint: { type: 'string' } },
+            },
+          },
+        },
+      ])
+    );
+
+    registerPluginSettings('schema-plugin', null);
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('checks the loaded plugin copy rather than a disabled higher-priority copy', () => {
+    activeStore.dispatch(
+      setPluginSettings([
+        {
+          name: 'dual-plugin',
+          type: 'development',
+          isLoaded: false,
+          description: '',
+          homepage: '',
+        },
+        {
+          name: 'dual-plugin',
+          type: 'shipped',
+          isLoaded: true,
+          description: '',
+          homepage: '',
+          headlamp: {
+            settingsSchema: {
+              type: 'object',
+              properties: { endpoint: { type: 'string' } },
+            },
+          },
+        },
+      ])
+    );
+
+    registerPluginSettings('dual-plugin', null);
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not warn when a plugin declares a boolean false settingsSchema', () => {
+    activeStore.dispatch(
+      setPluginSettings([
+        {
+          name: 'closed-schema-plugin',
+          isLoaded: true,
+          description: '',
+          homepage: '',
+          headlamp: {
+            settingsSchema: false,
+          },
+        },
+      ])
+    );
+
+    registerPluginSettings('closed-schema-plugin', null);
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+});
 
 describe('registerResourceRelationProvider', () => {
   let warnSpy: any;
@@ -354,5 +461,74 @@ describe('registerAppTheme', () => {
 
     expect(activeStore.getState().theme.name).toBe('Product Theme');
     expect(localStorage.headlampThemePreference).toBe('Product Theme');
+  });
+});
+
+describe('registerAppBarAction', () => {
+  beforeEach(() => {
+    activeStore = configureStore({ reducer: reducers });
+  });
+
+  const appBar = () => activeStore.getState().actionButtons;
+
+  it('registers a component as an action only', () => {
+    function ConsoleLogger() {
+      return null;
+    }
+
+    registerAppBarAction(ConsoleLogger);
+
+    expect(appBar().appBarActions).toEqual([ConsoleLogger]);
+    expect(appBar().appBarActionsProcessors).toHaveLength(0);
+  });
+
+  it('registers an { id, action } object as an action only', () => {
+    const action = { id: 'my-action', action: null };
+
+    registerAppBarAction(action);
+
+    expect(appBar().appBarActions).toEqual([action]);
+    expect(appBar().appBarActionsProcessors).toHaveLength(0);
+  });
+
+  it('registers a processor function as a processor only', () => {
+    const processor = ({ actions }: { actions: any[] }) => actions;
+
+    registerAppBarAction(processor);
+
+    expect(appBar().appBarActions).toHaveLength(0);
+    expect(appBar().appBarActionsProcessors).toHaveLength(1);
+    expect(appBar().appBarActionsProcessors[0].processor).toBe(processor);
+  });
+
+  it('registers an { id, processor } object as a processor only', () => {
+    const processor = {
+      id: 'my-processor',
+      processor: ({ actions }: { actions: any[] }) => actions,
+    };
+
+    registerAppBarAction(processor);
+
+    expect(appBar().appBarActions).toHaveLength(0);
+    expect(appBar().appBarActionsProcessors).toEqual([processor]);
+  });
+
+  it('does not pass a processor itself in the actions it processes', () => {
+    function ConsoleLogger() {
+      return null;
+    }
+    const seen: any[][] = [];
+    const processor = ({ actions }: { actions: any[] }) => {
+      seen.push(actions);
+      return actions;
+    };
+
+    registerAppBarAction(ConsoleLogger);
+    registerAppBarAction(processor);
+    for (const { processor: run } of appBar().appBarActionsProcessors) {
+      run({ actions: appBar().appBarActions });
+    }
+
+    expect(seen).toEqual([[ConsoleLogger]]);
   });
 });

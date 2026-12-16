@@ -2,6 +2,12 @@
   "name": "@headlamp-k8s/headlamp-events",
   "version": "0.0.1",
   "description": "An example of reacting to Headlamp events.",
+  "headlamp": {
+    "i18n": [
+      "en",
+      "de"
+    ]
+  },
   "scripts": {
     "start": "headlamp-plugin start",
     "build": "headlamp-plugin build",
@@ -34,9 +40,13 @@
     "@kinvolk/headlamp-plugin": "^0.15.0-alpha.1"
   },
   "overrides": {
+    "crypto-browserify": "npm:dry-uninstall",
     "typescript": "5.6.2",
     "vitest": "^5.0.4",
     "@vitest/coverage-istanbul": "^5.0.4",
-    "webpack-dev-middleware": "^7.4.6"
+    "webpack-dev-middleware": "^7.4.6",
+    "i18next": "^26.3.4",
+    "css-what": "^8.1.0",
+    "@joshwooding/vite-plugin-react-docgen-typescript": "^0.9.1"
   }
 }

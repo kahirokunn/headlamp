@@ -36,6 +36,8 @@ vi.mock('./queryClient', () => ({
   queryClient: {
     removeQueries: vi.fn(),
     invalidateQueries: vi.fn(),
+    resetQueries: vi.fn(),
+    cancelQueries: vi.fn(),
   },
   resetAccessibleNamespaces: vi.fn(),
 }));
@@ -66,7 +68,6 @@ describe('auth', () => {
         json: vi.fn().mockResolvedValue({}),
       };
       mockBackendFetch.mockResolvedValue(mockResponse as Response);
-
       const result = await setToken(cluster, token);
 
       expect(result).toBe(true);

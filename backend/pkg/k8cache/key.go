@@ -13,69 +13,21 @@
 package k8cache
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	stdpath "path"
 	"strconv"
 	"strings"
 
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/kubeconfig"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/clientcmd/api"
 )
 
 // ContextCacheKey binds cached responses, authorization clients and watchers to
 // the same connection settings, while preserving stateless users' store keys.
 func ContextCacheKey(contextKey string, k *kubeconfig.Context) (string, error) {
-	if contextKey == "" || k == nil {
-		return "", fmt.Errorf("context key and context are required for caching")
-	}
-
-	var cluster api.Cluster
-	if k.Cluster != nil {
-		cluster = *k.Cluster
-	}
-
-	var authInfo api.AuthInfo
-
-	var execDetails struct {
-		Config                  runtime.Object
-		StdinUnavailable        bool
-		StdinUnavailableMessage string
-		PluginPolicy            api.PluginPolicy
-	}
-
-	if k.AuthInfo != nil {
-		authInfo = *k.AuthInfo
-		if authInfo.Exec != nil {
-			execDetails.Config = authInfo.Exec.Config
-			execDetails.StdinUnavailable = authInfo.Exec.StdinUnavailable
-			execDetails.StdinUnavailableMessage = authInfo.Exec.StdinUnavailableMessage
-			execDetails.PluginPolicy = authInfo.Exec.PluginPolicy
-		}
-	}
-
-	namespace := ""
-	if k.KubeContext != nil {
-		namespace = k.KubeContext.Namespace
-	}
-
-	connection, err := json.Marshal(struct {
-		Cluster   api.Cluster
-		AuthInfo  api.AuthInfo
-		Source    int
-		Namespace string
-		// These exec settings are excluded from AuthInfo's JSON.
-		ExecDetails any
-	}{cluster, authInfo, k.Source, namespace, execDetails})
-	if err != nil {
-		// Serialization errors may contain credential values supplied by an exec plugin.
-		return "", fmt.Errorf("could not identify connection settings for caching")
-	}
-
-	return fmt.Sprintf("%s\x00%x", contextKey, sha256.Sum256(connection)), nil
+	return k.ConnectionKey(contextKey)
 }
 
 // CacheKey identifies a representation of an API request within one connection.
@@ -89,7 +41,8 @@ type CacheKey struct {
 
 // apiRequestPath returns the Kubernetes API path without any /clusters/{name} prefix.
 func apiRequestPath(u *url.URL) (string, bool) {
-	parts := strings.Split(strings.TrimRight(u.Path, "/"), "/")
+	cleaned := stdpath.Clean("/" + strings.TrimPrefix(u.Path, "/"))
+	parts := strings.Split(strings.TrimRight(cleaned, "/"), "/")
 
 	index := kubernetesAPIPathIndex(parts)
 	if index < 0 {
@@ -178,7 +131,9 @@ func CacheableRequest(r *http.Request) bool {
 	}
 
 	watching, _ := strconv.ParseBool(query.Get("watch"))
-	if watching || query.Get("sendInitialEvents") != "" || query.Get("continue") != "" ||
+
+	following, _ := strconv.ParseBool(query.Get("follow"))
+	if watching || following || query.Get("sendInitialEvents") != "" || query.Get("continue") != "" ||
 		query.Get("limit") != "" || query.Get("resourceVersionMatch") != "" ||
 		(query.Get("resourceVersion") != "" && query.Get("resourceVersion") != "0") {
 		return false

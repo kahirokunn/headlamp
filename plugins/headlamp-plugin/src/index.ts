@@ -30,7 +30,12 @@ import * as Notification from './lib/notification';
 import * as Router from './lib/router';
 import * as Utils from './lib/util';
 import { Headlamp, Plugin } from './plugin/lib';
-import { getSupportedLocales, isLocaleSupported, useTranslation } from './plugin/pluginI18n';
+import {
+  getPluginTranslation,
+  getSupportedLocales,
+  isLocaleSupported,
+  useTranslation,
+} from './plugin/pluginI18n';
 import { PluginSettingsDetailsProps } from './plugin/pluginsSlice';
 import type {
   AppThemeRegistrationOptions,
@@ -92,7 +97,16 @@ import Registry, {
   runCommand,
 } from './plugin/registry';
 import type { ClusterDeleteHandler, ClusterEmptyStateProps } from './redux/clusterProviderSlice';
+import { PluginSettingsAPI as Settings } from './settings/pluginSettings';
 export type { ApiResource } from './plugin/registry';
+export type { PluginSettingsValidatedOptions } from './settings/pluginSettings';
+export type {
+  PluginSettingsSchema,
+  PluginSettingsValidationError,
+  PluginSettingsValidationResult,
+  PluginSettingsValueResult,
+  PluginSettingsValidator,
+} from './settings/pluginSettingsValidation';
 
 // We export k8s (lowercase) since someone may use it as we do in the Headlamp source code.
 export {
@@ -146,6 +160,7 @@ export {
   registerAppTheme,
   registerKubeObjectGlance,
   useTranslation,
+  getPluginTranslation,
   isLocaleSupported,
   getSupportedLocales,
   registerCustomCreateProject,
@@ -157,6 +172,7 @@ export {
   registerProjectApiResource,
   registerProjectDeleteButton,
   Activity,
+  Settings,
 };
 
 export type {
